@@ -1,0 +1,46 @@
+services:
+  atrium:
+    build: .
+    ports: ["8000:8000"]
+    env_file: .env
+    environment:
+      ATRIUM_DB_DRIVER: postgresql
+      ATRIUM_DB_HOST: postgres
+      ATRIUM_DB_USER: atrium
+      ATRIUM_DB_PASSWORD: atrium
+      ATRIUM_DB_NAME: atrium
+      ATRIUM_REDIS_URL: redis://redis:6379/0
+      ATRIUM_CACHE_BACKEND: redis
+      ATRIUM_RATE_LIMIT_BACKEND: redis
+      ATRIUM_CB_BACKEND: redis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: atrium
+      POSTGRES_PASSWORD: atrium
+      POSTGRES_DB: atrium
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U atrium"]
+      interval: 5s
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+    volumes:
+      - redisdata:/data
+
+volumes:
+  pgdata:
+  redisdata:
