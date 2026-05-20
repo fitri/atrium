@@ -8,7 +8,7 @@ import structlog
 
 from atrium.config import settings
 from atrium.db.session import async_session_factory
-from atrium.db.models import MessageModel, ChatModel
+from atrium.db.models import MessageModel, ChatModel, SystemPromptModel
 from atrium.schemas.message import MessageSendRequest, MessageResponse
 from atrium.api.deps import get_current_user
 from atrium.services.chat_service import ChatService
@@ -99,13 +99,14 @@ async def send_message(chat_id: str, body: MessageSendRequest, request: Request)
 
 async def _sse_generator(request: Request, chat_id: str, message_id: str, user_id: str):
     import asyncio
-    idle_timer_task = None
-    upstream_resp = None
+    event_queue = asyncio.Queue()
 
-    async def send_heartbeat():
+    async def heartbeat_task():
         while True:
             await asyncio.sleep(15)
-            yield "event: heartbeat\ndata: {}\n\n"
+            await event_queue.put("event: heartbeat\ndata: {}\n\n")
+
+    heartbeat_handle = None
 
     try:
         async with async_session_factory() as session:
@@ -130,11 +131,11 @@ async def _sse_generator(request: Request, chat_id: str, message_id: str, user_i
             provider = get_llm_provider(chat.model)
 
             system_prompt = None
-            if chat.system_prompt:
+            if chat.system_prompt_id:
                 sp_result = await session.execute(
-                    select(MessageModel).where(MessageModel.id == chat.system_prompt_id)
+                    select(SystemPromptModel).where(SystemPromptModel.id == chat.system_prompt_id)
                 )
-                sp = sp_result.scalar_one_or_none()
+                system_prompt = sp_result.scalar_one_or_none()
 
             all_messages = []
             msgs_result = await session.execute(
@@ -150,25 +151,74 @@ async def _sse_generator(request: Request, chat_id: str, message_id: str, user_i
 
         llm_messages = [{"role": m.role, "content": m.content} for m in all_messages]
         if system_prompt:
-            llm_messages.insert(0, {"role": "system", "content": system_prompt.content if hasattr(system_prompt, 'content') else system_prompt})
+            llm_messages.insert(0, {"role": "system", "content": system_prompt.content})
 
         cb = CircuitBreaker(name=f"llm:{chat.model}", failure_threshold=settings.cb_failure_threshold,
                             recovery_timeout_s=settings.cb_recovery_timeout_s,
                             half_open_max_calls=settings.cb_half_open_max_calls)
 
+        # Start heartbeat task
+        heartbeat_handle = asyncio.ensure_future(heartbeat_task())
+
+        async def stream_llm():
+            try:
+                async for chunk in cb.call(provider.stream_chat, llm_messages, model=chat.model):
+                    if await request.is_disconnected():
+                        await event_queue.put(None)  # sentinel to stop
+                        return
+                    if chunk.reasoning_content:
+                        await event_queue.put(f"event: thinking\ndata: {json.dumps({'content': chunk.reasoning_content})}\n\n")
+                    if chunk.content:
+                        await event_queue.put(f"event: token\ndata: {json.dumps({'token': chunk.content, 'index': chunk.index})}\n\n")
+                    if chunk.usage:
+                        await event_queue.put(f"event: usage\ndata: {json.dumps({'prompt_tokens': chunk.usage.prompt_tokens, 'completion_tokens': chunk.usage.completion_tokens})}\n\n")
+                await event_queue.put("__DONE__")
+            except Exception as e:
+                await event_queue.put(f"event: error\ndata: {json.dumps({'code': 'LLM_UPSTREAM_ERROR', 'message': str(e)})}\n\n")
+                await event_queue.put("__ERROR__")
+
+        llm_task = asyncio.ensure_future(stream_llm())
+
+        while True:
+            item = await event_queue.get()
+            if item is None:  # disconnected
+                break
+            if item == "__DONE__":
+                break
+            if item == "__ERROR__":
+                break
+            if item.startswith("event: token"):
+                chunk_data = json.loads(item.split("data: ")[1])
+                full_content += chunk_data.get("token", "")
+            if item.startswith("event: usage"):
+                usage_data = json.loads(item.split("data: ")[1])
+                total_completion_tokens = usage_data.get("completion_tokens", 0)
+            yield item
+
+        # Cleanup
+        if heartbeat_handle:
+            heartbeat_handle.cancel()
+        if llm_task:
+            llm_task.cancel()
+
+        # Check final state
+        last_item = None
         try:
-            async for chunk in cb.call(provider.stream_chat, llm_messages, model=chat.model):
-                if await request.is_disconnected():
-                    break
-                if chunk.content:
-                    full_content += chunk.content
-                    yield f"event: token\ndata: {json.dumps({'token': chunk.content, 'index': chunk.index})}\n\n"
-                if chunk.usage:
-                    total_completion_tokens = chunk.usage.completion_tokens
-                    yield f"event: usage\ndata: {json.dumps({'prompt_tokens': chunk.usage.prompt_tokens, 'completion_tokens': chunk.usage.completion_tokens})}\n\n"
+            llm_task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
-            yield f"event: done\ndata: {json.dumps({'total_tokens': total_completion_tokens + sum(len(m.get('content', '')) for m in llm_messages), 'finish_reason': 'stop'})}\n\n"
+        # On success, emit done and save
+        final_status = None
+        while not event_queue.empty():
+            last_item = event_queue.get_nowait()
+            if isinstance(last_item, str) and last_item.startswith("event:"):
+                final_status = last_item
 
+        if not final_status or final_status == "__DONE__":
+            yield f"event: done\ndata: {json.dumps({'total_tokens': total_completion_tokens, 'finish_reason': 'stop'})}\n\n"
             async with async_session_factory() as session:
                 async with session.begin():
                     result = await session.execute(select(MessageModel).where(MessageModel.id == message_id))
@@ -179,18 +229,9 @@ async def _sse_generator(request: Request, chat_id: str, message_id: str, user_i
                         final_msg.token_count = total_completion_tokens
                         final_msg.completed_at = datetime.now(timezone.utc)
 
-        except Exception as e:
-            yield f"event: error\ndata: {json.dumps({'code': 'LLM_UPSTREAM_ERROR', 'message': str(e)})}\n\n"
-            async with async_session_factory() as session:
-                async with session.begin():
-                    result = await session.execute(select(MessageModel).where(MessageModel.id == message_id))
-                    err_msg = result.scalar_one_or_none()
-                    if err_msg:
-                        err_msg.status = "error"
-                        err_msg.error = str(e)
-                        err_msg.completed_at = datetime.now(timezone.utc)
-
     except asyncio.CancelledError:
+        if heartbeat_handle:
+            heartbeat_handle.cancel()
         yield "event: cancelled\ndata: {}\n\n"
         async with async_session_factory() as session:
             async with session.begin():
@@ -199,6 +240,9 @@ async def _sse_generator(request: Request, chat_id: str, message_id: str, user_i
                 if cancel_msg:
                     cancel_msg.status = "cancelled"
                     cancel_msg.completed_at = datetime.now(timezone.utc)
+    finally:
+        if heartbeat_handle:
+            heartbeat_handle.cancel()
 
 
 @router.get("/{chat_id}/messages/{message_id}/stream")

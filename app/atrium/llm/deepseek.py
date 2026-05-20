@@ -40,6 +40,10 @@ class DeepSeekProvider(LLMProvider):
                     chunk_data = json.loads(data_str)
                     delta = chunk_data.get("choices", [{}])[0].get("delta", {})
                     content = delta.get("content", "")
+                    reasoning = delta.get("reasoning_content", "")
+                    if reasoning:
+                        yield StreamChunk(content="", index=chunk_data.get("choices", [{}])[0].get("index", 0),
+                                          reasoning_content=reasoning)
                     if content:
                         yield StreamChunk(content=content,
                             index=chunk_data.get("choices", [{}])[0].get("index", 0))

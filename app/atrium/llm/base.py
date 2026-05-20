@@ -16,6 +16,7 @@ class StreamChunk:
     index: int
     finish_reason: str | None = None
     usage: Usage | None = None
+    reasoning_content: str | None = None
 
 
 @dataclass

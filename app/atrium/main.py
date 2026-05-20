@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from atrium.config import settings
 from atrium.logging import setup_logging
-from atrium.api.routes import health, auth, chats, messages, admin
+from atrium.api.routes import health, auth, chats, messages, admin, prompts
 from atrium.api.middleware import auth_middleware, trace_id_middleware
 from atrium.db.session import init_db, close_db
 from atrium.outbox.worker import OutboxWorker
@@ -58,6 +58,7 @@ app.include_router(auth.router)
 app.include_router(chats.router)
 app.include_router(messages.router)
 app.include_router(admin.router)
+app.include_router(prompts.router)
 
 if settings.metrics_enabled:
     app.include_router(metrics_router)
